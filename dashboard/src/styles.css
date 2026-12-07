@@ -56,6 +56,11 @@ button {
   cursor: pointer;
 }
 
+button:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
 .error {
   border: 1px solid #fecaca;
   background: #fff1f2;
@@ -181,6 +186,35 @@ th {
   padding-top: 10px;
 }
 
+.threat-row {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) 3ch;
+  gap: 12px;
+  align-items: center;
+}
+
+.threat-row meter {
+  width: 100%;
+}
+
+.two-column .list {
+  max-height: 440px;
+  overflow-y: auto;
+}
+
+summary {
+  cursor: pointer;
+}
+
+small {
+  color: #475569;
+}
+
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 code {
   display: block;
   margin-top: 4px;
@@ -199,4 +233,6 @@ code {
     flex-direction: column;
   }
 }
+
+@tailwind utilities;
 
