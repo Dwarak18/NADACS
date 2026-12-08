@@ -3,14 +3,11 @@ import { createRoot } from "react-dom/client";
 import { Activity, AlertTriangle, FileCheck2, ShieldCheck } from "lucide-react";
 import "./styles.css";
 
-const DECISION_URL = import.meta.env.VITE_DECISION_ENGINE_URL || "http://localhost:8080";
-const ENFORCEMENT_URL = import.meta.env.VITE_ENFORCEMENT_URL || "http://localhost:8090";
-const AUDIT_URL = import.meta.env.VITE_AUDIT_LOG_URL || "http://localhost:8010";
-
-async function fetchJson(url) {
-  const response = await fetch(url);
+async function fetchJson(url, options) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(20000), ...options });
   if (!response.ok) {
-    throw new Error(`${url} returned ${response.status}`);
+    const body = await response.json().catch(() => ({}));
+    throw new Error(body.error || `${url} returned ${response.status}`);
   }
   return response.json();
 }
@@ -21,18 +18,20 @@ function StatusCard({ icon: Icon, label, value, detail }) {
       <Icon size={22} />
       <div>
         <p>{label}</p>
-        <strong>{value}</strong>
+        <strong className="tabular-nums">{value}</strong>
         <span>{detail}</span>
       </div>
     </section>
   );
 }
 
-function DecisionRow({ decision, onApprove }) {
+function DecisionRow({ decision, onApprove, approving }) {
   return (
     <tr>
       <td>
-        <span className={`pill ${decision.action}`}>{decision.action}</span>
+        <span className={`pill ${decision.action}`}>
+          {decision.enforcement?.status === "failed" ? "Failed" : decision.action}
+        </span>
       </td>
       <td>{decision.target?.ip || "unknown"}</td>
       <td>{decision.labels?.join(", ") || "none"}</td>
@@ -40,7 +39,9 @@ function DecisionRow({ decision, onApprove }) {
       <td>{decision.reason}</td>
       <td>
         {decision.action === "review" ? (
-          <button onClick={() => onApprove(decision.decision_id)}>Contain</button>
+          <button disabled={Boolean(approving)} onClick={() => onApprove(decision.decision_id)}>
+            {approving === decision.decision_id ? "Approving…" : "Approve"}
+          </button>
         ) : (
           <span className="muted">-</span>
         )}
@@ -49,34 +50,107 @@ function DecisionRow({ decision, onApprove }) {
   );
 }
 
+function FlowViews({ detections }) {
+  const sources = new Map();
+  for (const detection of detections) {
+    if (!detection.labels?.length) continue;
+    const key = JSON.stringify([detection.segment, detection.src_ip]);
+    const source = sources.get(key) || { detection, count: 0 };
+    source.count += 1;
+    sources.set(key, source);
+  }
+  const threats = [...sources.values()].sort((a, b) => b.count - a.count);
+  return (
+    <>
+      <section className="panel">
+        <div className="panel-heading">
+          <h2>Threat Map</h2>
+          <span>Recent flagged flows by segment and source</span>
+        </div>
+        <ul className="list">
+          {threats.map(({ detection, count }) => (
+            <li key={detection.flow_id} className="threat-row">
+              <span>{detection.segment} / {detection.src_ip}</span>
+              <meter aria-label="Flagged flows" value={count} max={Math.max(1, detections.length)} />
+              <strong>{count}</strong>
+            </li>
+          ))}
+          {!threats.length && <li className="empty">No flagged sources in the current window.</li>}
+        </ul>
+      </section>
+      <section className="panel">
+        <div className="panel-heading">
+          <h2>Recent Flows</h2>
+          <span>{detections.length} flows</span>
+        </div>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Time</th><th>Agent / segment</th><th>Route</th><th>Protocol</th><th>Traffic</th><th>Signals</th></tr>
+            </thead>
+            <tbody>
+              {detections.map(({ flow_id, flow, labels, reasons }) => (
+                <tr key={flow_id}>
+                  <td>{new Date(flow.end_time).toLocaleTimeString()}</td>
+                  <td>{flow.agent_id}<br />{flow.segment}</td>
+                  <td>{flow.src_ip} → {flow.dst_ip}<br />Destination port {flow.dst_port}</td>
+                  <td>{flow.protocol}</td>
+                  <td>{flow.bytes.toLocaleString()} B / {flow.packets.toLocaleString()} packets</td>
+                  <td title={reasons.join("; ")}>{labels.join(", ") || "None"}</td>
+                </tr>
+              ))}
+              {!detections.length && <tr><td colSpan="6" className="empty">No flows received yet.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </>
+  );
+}
+
 function App() {
+  const [detections, setDetections] = useState([]);
   const [decisions, setDecisions] = useState([]);
   const [actions, setActions] = useState([]);
   const [events, setEvents] = useState([]);
-  const [verify, setVerify] = useState({ valid: false, events: 0 });
+  const [verify, setVerify] = useState(null);
   const [error, setError] = useState("");
+  const [approvalError, setApprovalError] = useState("");
+  const [approving, setApproving] = useState("");
 
   async function load() {
     try {
-      const [decisionData, actionData, eventData, verifyData] = await Promise.all([
-        fetchJson(`${DECISION_URL}/decisions`),
-        fetchJson(`${ENFORCEMENT_URL}/actions`),
-        fetchJson(`${AUDIT_URL}/events`),
-        fetchJson(`${AUDIT_URL}/verify`)
-      ]);
-      setDecisions(decisionData);
-      setActions(actionData);
-      setEvents(eventData);
-      setVerify(verifyData);
-      setError("");
+      const sources = [
+        ["/api/detections", setDetections],
+        ["/api/decisions", setDecisions],
+        ["/api/actions", setActions],
+        ["/api/audit/events", setEvents],
+        ["/api/audit/verify", setVerify]
+      ];
+      const results = await Promise.allSettled(sources.map(async ([url, update]) => update(await fetchJson(url))));
+      if (results.at(-1).status === "rejected") setVerify(null);
+      setError(results.filter((result) => result.status === "rejected").map((result) => result.reason.message).join(". "));
     } catch (err) {
       setError(err.message);
     }
   }
 
   async function approve(decisionId) {
-    await fetch(`${DECISION_URL}/decisions/${decisionId}/approve`, { method: "POST" });
-    await load();
+    setApproving(decisionId);
+    setApprovalError("");
+    try {
+      const decision = await fetchJson(`/api/decisions/${decisionId}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}"
+      });
+      setDecisions((current) => current.map((item) => item.decision_id === decisionId ? decision : item));
+      await load();
+    } catch (err) {
+      setApprovalError(err.message);
+    } finally {
+      setApproving("");
+    }
   }
 
   useEffect(() => {
@@ -87,7 +161,7 @@ function App() {
 
   const summary = useMemo(() => {
     return {
-      contain: decisions.filter((item) => item.action === "contain").length,
+      contain: decisions.filter((item) => item.enforcement?.status === "simulated").length,
       review: decisions.filter((item) => item.action === "review").length,
       observe: decisions.filter((item) => item.action === "observe").length
     };
@@ -103,13 +177,15 @@ function App() {
         <button onClick={load}>Refresh</button>
       </header>
 
-      {error ? <div className="error">Service connection issue: {error}</div> : null}
+      {error && <div className="error" role="status">Some panels could not refresh. {error}</div>}
+      {approvalError && <div className="error" role="alert">{approvalError}</div>}
 
       <section className="status-grid">
         <StatusCard icon={AlertTriangle} label="Review Queue" value={summary.review} detail="Human approval required" />
         <StatusCard icon={ShieldCheck} label="Contained" value={summary.contain} detail="Simulated enforcement actions" />
         <StatusCard icon={Activity} label="Observed" value={summary.observe} detail="Below response threshold" />
-        <StatusCard icon={FileCheck2} label="Audit Chain" value={verify.valid ? "Valid" : "Check"} detail={`${verify.events || 0} events`} />
+        <StatusCard icon={FileCheck2} label="Audit Chain" value={verify ? (verify.valid ? "Valid" : "Invalid") : "Unavailable"}
+          detail={verify?.failed_at ? `Failed at event ${verify.failed_at}` : `${verify?.events ?? "—"} events`} />
       </section>
 
       <section className="panel">
@@ -130,8 +206,8 @@ function App() {
               </tr>
             </thead>
             <tbody>
-              {decisions.map((decision) => (
-                <DecisionRow key={decision.decision_id} decision={decision} onApprove={approve} />
+              {[...decisions].sort((a, b) => Number(b.action === "review") - Number(a.action === "review")).map((decision) => (
+                <DecisionRow key={decision.decision_id} decision={decision} onApprove={approve} approving={approving} />
               ))}
               {!decisions.length ? (
                 <tr>
@@ -142,6 +218,8 @@ function App() {
           </table>
         </div>
       </section>
+
+      <FlowViews detections={detections} />
 
       <section className="two-column">
         <div className="panel">
@@ -166,10 +244,13 @@ function App() {
             <span>{events.length} latest</span>
           </div>
           <ul className="list">
-            {events.slice(0, 8).map((event) => (
+            {events.map((event) => (
               <li key={event.id}>
-                <strong>{event.event_type}</strong>
-                <code>{String(event.event_hash).slice(0, 18)}...</code>
+                <details>
+                  <summary>{event.event_type} <small>{new Date(event.created_at).toLocaleString()}</small></summary>
+                  <code>{event.event_hash}</code>
+                  <pre>{JSON.stringify(event.payload, null, 2)}</pre>
+                </details>
               </li>
             ))}
             {!events.length ? <li className="empty">Audit log is empty.</li> : null}
